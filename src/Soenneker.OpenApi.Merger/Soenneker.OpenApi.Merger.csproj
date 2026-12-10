@@ -45,7 +45,7 @@
 
     <ItemGroup>
         <PackageReference Include="Microsoft.OpenApi" Version="3.11.1" />
-        <PackageReference Include="Soenneker.Git.Util" Version="11.0.3973" />
-        <PackageReference Include="Soenneker.Utils.Yaml" Version="11.0.291" />
+        <PackageReference Include="Soenneker.Git.Util" Version="11.0.3975" />
+        <PackageReference Include="Soenneker.Utils.Yaml" Version="11.0.292" />
     </ItemGroup>
 </Project>
