@@ -8,9 +8,13 @@ namespace Soenneker.OpenApi.Merger;
 // Follow OpenAPI fields, never arbitrary user data (examples, defaults, extensions or property names).
 internal static class JsonTraversal
 {
+    private static readonly string[] _schemaMaps = { "properties", "patternProperties", "$defs", "definitions", "dependentSchemas" };
+    private static readonly string[] _schemaArrays = { "allOf", "anyOf", "oneOf", "prefixItems" };
+    private static readonly string[] _schemaChilds = { "items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contains", "not", "if", "then", "else", "propertyNames", "contentSchema" };
+
     internal static void Visit(JsonNode? node, ObjectKind kind, Action<JsonObject, ObjectKind, string> action, string pointer = "#")
     {
-        if (pointer.Count(static ch => ch == '/') > 128)
+        if (pointer.AsSpan().Count('/') > 128)
             throw new InvalidOperationException("OpenAPI structure exceeds the supported nesting depth.");
         // Microsoft.OpenApi drops boolean component schemas. Equivalent object schemas survive its round trip.
         if (kind == ObjectKind.Schema && node is JsonValue scalar && scalar.TryGetValue(out bool boolean))
@@ -43,9 +47,12 @@ internal static class JsonTraversal
                 return;
             if (obj[key] is not JsonObject map)
                 throw new InvalidOperationException($"Expected an object at {pointer}/{key}.");
-            foreach ((string name, JsonNode? value) in map.ToArray())
+            for (int i = 0, count = map.Count; i < count; i++)
+            {
+                (string name, JsonNode? value) = map.GetAt(i);
                 if (!name.StartsWith("x-", StringComparison.Ordinal) || key is not ("paths" or "responses"))
                     Visit(value, childKind, action, pointer + "/" + Escape(key) + "/" + Escape(name));
+            }
         }
         void Array(string key, ObjectKind childKind)
         {
@@ -69,11 +76,14 @@ internal static class JsonTraversal
                 if (obj["components"] is JsonObject components)
                     foreach ((string section, ObjectKind componentKind) in ComponentSections)
                         if (components[section] is JsonObject entries)
-                            foreach ((string name, JsonNode? value) in entries.ToArray())
+                            for (int i = 0, count = entries.Count; i < count; i++)
+                            {
+                                (string name, JsonNode? value) = entries.GetAt(i);
                                 Visit(value, componentKind, action, pointer + "/components/" + section + "/" + Escape(name));
+                            }
                 break;
             case ObjectKind.PathItem:
-                foreach ((string name, _) in obj.ToArray())
+                foreach ((string name, _) in obj)
                     if (IsHttpMethod(name))
                         Child(name, ObjectKind.Operation);
                 Map("additionalOperations", ObjectKind.Operation);
@@ -88,11 +98,11 @@ internal static class JsonTraversal
                 Map("callbacks", ObjectKind.Callback);
                 break;
             case ObjectKind.Schema:
-                foreach (string name in new[] { "properties", "patternProperties", "$defs", "definitions", "dependentSchemas" })
+                foreach (string name in _schemaMaps)
                     Map(name, ObjectKind.Schema);
-                foreach (string name in new[] { "allOf", "anyOf", "oneOf", "prefixItems" })
+                foreach (string name in _schemaArrays)
                     Array(name, ObjectKind.Schema);
-                foreach (string name in new[] { "items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contains", "not", "if", "then", "else", "propertyNames", "contentSchema" })
+                foreach (string name in _schemaChilds)
                     Child(name, ObjectKind.Schema);
                 break;
             case ObjectKind.Parameter:
@@ -127,7 +137,7 @@ internal static class JsonTraversal
                 Child("server", ObjectKind.Server);
                 break;
             case ObjectKind.Callback:
-                foreach ((string name, JsonNode? value) in obj.ToArray())
+                foreach ((string name, JsonNode? value) in obj)
                     if (name != "$ref" && !name.StartsWith("x-", StringComparison.Ordinal))
                         Visit(value, ObjectKind.PathItem, action, pointer + "/" + Escape(name));
                 break;
@@ -143,11 +153,11 @@ internal static class JsonTraversal
 
     internal static IEnumerable<KeyValuePair<string, JsonNode?>> Operations(JsonObject pathItem)
     {
-        foreach (var entry in pathItem.ToArray())
+        foreach (var entry in pathItem)
             if (IsHttpMethod(entry.Key))
                 yield return entry;
         if (pathItem["additionalOperations"] is JsonObject additional)
-            foreach (var entry in additional.ToArray())
+            foreach (var entry in additional)
                 yield return new("additionalOperations/" + Escape(entry.Key), entry.Value);
     }
 

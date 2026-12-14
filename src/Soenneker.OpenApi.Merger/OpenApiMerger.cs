@@ -193,6 +193,8 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         {
             cancellationToken.ThrowIfCancellationRequested();
             JsonObject root = (JsonObject)source.Document.DeepClone();
+            Dictionary<string, List<(int Index, string Name, string Pointer)>>? inheritance = null;
+            string operationPrefix = ToSafeId(source.Prefix) + "_";
             JsonTraversal.Visit(root, ObjectKind.Document, (obj, kind, pointer) =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -204,13 +206,13 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
                 if (kind == ObjectKind.Schema)
                 {
                     obj.Remove("$anchor"); // All anchors are rewritten to unambiguous JSON pointers.
-                    RewriteDiscriminator(obj, source, lookup, pointer);
+                    RewriteDiscriminator(obj, source, lookup, pointer, ref inheritance);
                 }
                 if (kind is ObjectKind.Operation or ObjectKind.Document)
                     RewriteSecurity(obj, source);
                 if (kind == ObjectKind.Operation)
                 {
-                    string baseId = ToSafeId(source.Prefix) + "_" + ToSafeId(StringValue(obj["operationId"]) ?? pointer);
+                    string baseId = operationPrefix + ToSafeId(StringValue(obj["operationId"]) ?? pointer);
                     string id = baseId;
                     for (int suffix = 2; !operationIds.Add(id); suffix++)
                         id = baseId + "_" + suffix;
@@ -255,7 +257,7 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         }
         merged["components"] = new JsonObject();
         foreach ((_, JsonObject root) in transformed)
-            MergeComponents(merged, root);
+            MergeComponents(merged, root, transfer: true);
 
         var extensionValues = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
         var conflictingExtensions = new HashSet<string>(StringComparer.Ordinal);
@@ -306,9 +308,11 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         // References to reusable path items/callbacks are also part of the resulting document.
         EnsureUniqueOperationIds(merged);
         ValidateContract(merged, cancellationToken);
-        PromoteNestedReferenceTargets(merged);
-        EnsureUniqueOperationIds(merged);
-        ValidateContract(merged, cancellationToken);
+        if (PromoteNestedReferenceTargets(merged))
+        {
+            EnsureUniqueOperationIds(merged);
+            ValidateContract(merged, cancellationToken);
+        }
         OpenApiDocument result = ReadModel(merged, "merged output", validate: true);
         new OpenApiWalker(new SchemaKeywordPreserver(is31)).Walk(result);
         _versions.Add(result, new OutputVersion(is31, is32));
@@ -382,7 +386,30 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         return "#/" + string.Join('/', segments.Select(static segment => Uri.EscapeDataString(JsonTraversal.Escape(segment))));
     }
 
-    private static void RewriteDiscriminator(JsonObject schema, SourceDocument source, Dictionary<string, SourceDocument> lookup, string pointer)
+    private static Dictionary<string, List<(int Index, string Name, string Pointer)>> IndexInheritance(JsonObject schemas)
+    {
+        var index = new Dictionary<string, List<(int, string, string)>>(StringComparer.Ordinal);
+        for (int i = 0; i < schemas.Count; i++)
+        {
+            (string name, JsonNode? child) = schemas.GetAt(i);
+            if (child is not JsonObject schema || schema["allOf"] is not JsonArray parents)
+                continue;
+            string pointer = "#/components/schemas/" + JsonTraversal.Escape(name);
+            foreach (JsonNode? node in parents)
+            {
+                if (node is not JsonObject parent || StringValue(parent["$ref"]) is not string reference)
+                    continue;
+                string key = Uri.UnescapeDataString(reference);
+                if (!index.TryGetValue(key, out var children))
+                    index.Add(key, children = []);
+                children.Add((i, name, pointer));
+            }
+        }
+        return index;
+    }
+
+    private static void RewriteDiscriminator(JsonObject schema, SourceDocument source, Dictionary<string, SourceDocument> lookup, string pointer,
+        ref Dictionary<string, List<(int Index, string Name, string Pointer)>>? inheritance)
     {
         if (schema["discriminator"] is not JsonObject discriminator)
             return;
@@ -404,27 +431,30 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         // allOf inheritance can use an implicit discriminator without listing descendants on the base schema.
         if (source.Document["components"]?["schemas"] is JsonObject schemas)
         {
-            var descendants = new HashSet<string>(StringComparer.Ordinal) { pointer };
-            bool added;
-            do
+            inheritance ??= IndexInheritance(schemas);
+            if (inheritance.TryGetValue(pointer, out var children))
             {
-                added = false;
-                foreach ((string name, JsonNode? child) in schemas)
+                // Preserve the original repeated scan order. Earlier siblings become eligible on the next pass.
+                var seen = new HashSet<string>(StringComparer.Ordinal) { pointer };
+                var queue = new PriorityQueue<(string Name, string Pointer), (int Pass, int Index)>();
+                foreach (var child in children)
+                    queue.Enqueue((child.Name, child.Pointer), (0, child.Index));
+
+                while (queue.TryDequeue(out var current, out var order))
                 {
-                    string childPointer = "#/components/schemas/" + JsonTraversal.Escape(name);
-                    if (descendants.Contains(childPointer) || child is not JsonObject childSchema || childSchema["allOf"] is not JsonArray parents)
+                    if (!seen.Add(current.Pointer))
                         continue;
-                    if (!parents.OfType<JsonObject>().Any(parent => StringValue(parent["$ref"]) is string parentRef && descendants.Contains(Uri.UnescapeDataString(parentRef))))
-                        continue;
-                    descendants.Add(childPointer);
-                    if (!mapping.ContainsKey(name))
-                        mapping[name] = childPointer;
-                    added = true;
+                    if (!mapping.ContainsKey(current.Name))
+                        mapping[current.Name] = current.Pointer;
+                    if (inheritance.TryGetValue(current.Pointer, out var nested))
+                        foreach (var child in nested)
+                            queue.Enqueue((child.Name, child.Pointer), (child.Index > order.Index ? order.Pass : order.Pass + 1, child.Index));
                 }
-            } while (added);
+            }
         }
-        foreach ((string key, JsonNode? value) in mapping.ToArray())
+        for (int i = 0; i < mapping.Count; i++)
         {
+            (string key, JsonNode? value) = mapping.GetAt(i);
             string reference = StringValue(value) ?? throw new InvalidOperationException($"Invalid discriminator mapping '{key}' in '{source.FilePath}'.");
             if (source.ComponentRenameMaps["schemas"].ContainsKey(reference))
                 reference = "#/components/schemas/" + JsonTraversal.Escape(reference);
@@ -442,17 +472,21 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         {
             if (requirement is not JsonObject original)
                 throw new InvalidOperationException($"Invalid security requirement in '{source.FilePath}'.");
-            var replacements = new JsonObject();
-            foreach ((string key, JsonNode? value) in original)
+            foreach ((string key, JsonNode? value) in Detach(original))
             {
                 if (!source.ComponentRenameMaps["securitySchemes"].TryGetValue(key, out string? renamed))
                     throw new InvalidOperationException($"Security requirement references missing security scheme '{key}' in '{source.FilePath}'.");
-                replacements[renamed] = value?.DeepClone();
+                original[renamed] = value;
             }
-            original.Clear();
-            foreach ((string key, JsonNode? value) in replacements)
-                original[key] = value?.DeepClone();
         }
+    }
+
+    // A JsonNode can have only one parent. Detach complete maps before transferring their subtrees.
+    private static KeyValuePair<string, JsonNode?>[] Detach(JsonObject map)
+    {
+        var entries = map.ToArray();
+        map.Clear();
+        return entries;
     }
 
     private static void RenameKeys(JsonObject? components, Dictionary<string, Dictionary<string, string>> maps)
@@ -463,10 +497,9 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         {
             if (components[section] is not JsonObject entries)
                 continue;
-            var replacement = new JsonObject();
-            foreach ((string key, JsonNode? value) in entries)
-                replacement[names[key]] = value?.DeepClone();
-            components[section] = replacement;
+            if (names.Any(static pair => pair.Key != pair.Value))
+                foreach ((string key, JsonNode? value) in Detach(entries))
+                    entries[names[key]] = value;
         }
     }
 
@@ -476,18 +509,16 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         {
             if (root[section] is not JsonObject paths)
                 continue;
-            var replacement = new JsonObject();
-            foreach ((string key, JsonNode? value) in paths)
+            foreach ((string key, JsonNode? value) in Detach(paths))
             {
                 string newKey = section == "paths" && key.StartsWith("x-", StringComparison.Ordinal) ? key : section == "paths" ? PrefixPath(prefix, key) : ToSafeId(prefix) + "_" + key;
-                if (!replacement.TryAdd(newKey, value?.DeepClone()))
+                if (!paths.TryAdd(newKey, value))
                     throw new InvalidOperationException($"Multiple paths become '{newKey}' after applying prefix '{prefix}'.");
             }
-            root[section] = replacement;
         }
     }
 
-    private static void MergeComponents(JsonObject merged, JsonObject source)
+    private static void MergeComponents(JsonObject merged, JsonObject source, bool transfer = false)
     {
         if (source["components"] is not JsonObject components)
             return;
@@ -501,8 +532,9 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             if (!JsonTraversal.ComponentSections.Any(item => item.Section == section) || entries is not JsonObject map)
                 throw new InvalidOperationException($"Unsupported component section '{section}'.");
             JsonObject destination = (merged["components"]![section] ??= new JsonObject()).AsObject();
-            foreach ((string name, JsonNode? value) in map)
-                if (!destination.TryAdd(name, value?.DeepClone()))
+            IEnumerable<KeyValuePair<string, JsonNode?>> members = transfer ? Detach(map) : map;
+            foreach ((string name, JsonNode? value) in members)
+                if (!destination.TryAdd(name, transfer ? value : value?.DeepClone()))
                     throw new InvalidOperationException($"Component name collision: {section}/{name}.");
         }
     }
@@ -581,6 +613,10 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
 
     private static string ToSafeId(string value)
     {
+        if (value.Length != 0 && value[0] != '_' && value[^1] != '_' && !value.Contains("__", StringComparison.Ordinal) &&
+            !value.AsSpan().ContainsAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"))
+            return value;
+
         var builder = new StringBuilder(value.Length);
         foreach (char ch in value)
         {
@@ -600,20 +636,24 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
 
     private static string EscapeUnescapedJsonControlCharacters(string json)
     {
-        var builder = new StringBuilder(json.Length);
+        StringBuilder? builder = null;
+        int start = 0;
         bool inString = false;
         bool escaped = false;
-        foreach (char ch in json)
+        for (int i = 0; i < json.Length; i++)
         {
+            char ch = json[i];
             if (inString && ch < ' ')
             {
                 if (escaped)
                     throw new JsonException("A control character cannot follow an unpaired JSON escape character.");
+                builder ??= new StringBuilder(json.Length);
+                builder.Append(json, start, i - start);
+                start = i + 1;
                 builder.Append("\\u").Append(((int)ch).ToString("X4"));
                 escaped = false;
                 continue;
             }
-            builder.Append(ch);
             if (escaped)
                 escaped = false;
             else if (inString && ch == '\\')
@@ -621,6 +661,6 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             else if (ch == '"')
                 inString = !inString;
         }
-        return builder.ToString();
+        return builder is null ? json : builder.Append(json, start, json.Length - start).ToString();
     }
 }

@@ -10,7 +10,7 @@ namespace Soenneker.OpenApi.Merger;
 
 public sealed partial class OpenApiMerger
 {
-    private static void PromoteNestedReferenceTargets(JsonObject root)
+    private static bool PromoteNestedReferenceTargets(JsonObject root)
     {
         // Microsoft.OpenApi's typed references only round-trip direct component targets reliably.
         // Hoist nested targets instead of flattening their schemas or discarding pointer suffixes.
@@ -24,8 +24,7 @@ public sealed partial class OpenApiMerger
                 if (StringValue(obj["$ref"]) is not string reference)
                     return;
                 string decoded = Uri.UnescapeDataString(reference);
-                string[] segments = decoded.Split('/');
-                if (segments.Length == 4 && segments[1] == "components")
+                if (decoded.StartsWith("#/components/", StringComparison.Ordinal) && decoded.AsSpan().Count('/') == 3)
                     return;
                 if (promoted.TryGetValue(decoded, out string? existing))
                 {
@@ -49,6 +48,7 @@ public sealed partial class OpenApiMerger
                 pending.Enqueue((copy, kind));
             });
         }
+        return promoted.Count != 0;
     }
 
     private static bool TryResolvePointer(JsonNode root, string reference, out JsonNode? result, bool uriEncoded = true)
@@ -58,12 +58,13 @@ public sealed partial class OpenApiMerger
             return true;
         if (!reference.StartsWith("#/", StringComparison.Ordinal))
             return false;
-        string pointer = uriEncoded ? Uri.UnescapeDataString(reference[2..]) : reference[2..];
-        foreach (string encoded in pointer.Split('/'))
+        ReadOnlySpan<char> pointer = (uriEncoded ? Uri.UnescapeDataString(reference) : reference).AsSpan(2);
+        foreach (Range range in pointer.Split('/'))
         {
-            if (Regex.IsMatch(encoded, "~(?![01])"))
+            ReadOnlySpan<char> encoded = pointer[range];
+            if (encoded.Contains('~') && Regex.IsMatch(encoded, "~(?![01])"))
                 return false;
-            string segment = JsonTraversal.Unescape(encoded);
+            string segment = JsonTraversal.Unescape(encoded.ToString());
             if (result is JsonObject obj && obj.TryGetPropertyValue(segment, out JsonNode? child))
                 result = child;
             else if (result is JsonArray array && (segment == "0" || !segment.StartsWith('0')) &&
@@ -79,6 +80,7 @@ public sealed partial class OpenApiMerger
 
     private static JsonObject ResolveObject(JsonObject root, JsonObject obj)
     {
+        if (!obj.ContainsKey("$ref")) return obj;
         var seen = new HashSet<string>(StringComparer.Ordinal);
         while (StringValue(obj["$ref"]) is string reference)
         {
@@ -94,20 +96,19 @@ public sealed partial class OpenApiMerger
 
     private static void ValidateContract(JsonObject root, CancellationToken cancellationToken)
     {
-        var operationPointers = new HashSet<string>(StringComparer.Ordinal);
-        var schemaPointers = new HashSet<string>(StringComparer.Ordinal);
         var operationIds = new HashSet<string>(StringComparer.Ordinal);
         var objectKinds = new Dictionary<string, ObjectKind>(StringComparer.Ordinal);
+        var checks = new List<(JsonObject Object, ObjectKind Kind, string Pointer)>();
         JsonTraversal.Visit(root, ObjectKind.Document, (obj, kind, pointer) =>
         {
+            cancellationToken.ThrowIfCancellationRequested();
             objectKinds[pointer] = kind;
-            if (kind == ObjectKind.Operation)
-                operationPointers.Add(pointer);
-            if (kind == ObjectKind.Schema)
-                schemaPointers.Add(pointer);
+            if (kind is ObjectKind.Document or ObjectKind.Operation or ObjectKind.Link or ObjectKind.PathItem ||
+                obj.ContainsKey("$ref") || (kind == ObjectKind.Schema && obj.ContainsKey("discriminator")))
+                checks.Add((obj, kind, pointer));
         });
 
-        JsonTraversal.Visit(root, ObjectKind.Document, (obj, kind, pointer) =>
+        foreach ((JsonObject obj, ObjectKind kind, string pointer) in checks)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (obj.ContainsKey("$ref"))
@@ -125,7 +126,7 @@ public sealed partial class OpenApiMerger
                 {
                     string? reference = StringValue(value);
                     if (reference == null || !TryResolvePointer(root, reference, out _) ||
-                        !schemaPointers.Contains(Uri.UnescapeDataString(reference)))
+                        !objectKinds.TryGetValue(Uri.UnescapeDataString(reference), out ObjectKind mapped) || mapped != ObjectKind.Schema)
                         throw new InvalidOperationException(
                             $"Discriminator mapping '{key}' at {pointer} must reference a schema: '{reference}'.");
                 }
@@ -145,14 +146,14 @@ public sealed partial class OpenApiMerger
             if (kind == ObjectKind.Link && !obj.ContainsKey("$ref"))
             {
                 string? reference = StringValue(obj["operationRef"]);
-                if (reference == null || !operationPointers.Contains(Uri.UnescapeDataString(reference)))
+                if (reference == null || !objectKinds.TryGetValue(Uri.UnescapeDataString(reference), out ObjectKind linked) || linked != ObjectKind.Operation)
                     throw new InvalidOperationException(
                         $"Link at {pointer} must reference an existing operation: '{reference}'.");
             }
 
             if (kind == ObjectKind.PathItem)
                 ValidatePathParameters(root, obj, pointer);
-        });
+        }
 
         if (root["paths"] is JsonObject paths)
         {
@@ -206,18 +207,30 @@ public sealed partial class OpenApiMerger
     private static void ValidatePathParameters(JsonObject root, JsonObject pathItem, string pointer)
     {
         bool regularPath = pointer.StartsWith("#/paths/", StringComparison.Ordinal) &&
-                           pointer["#/paths/".Length..].IndexOf('/') < 0;
-        string path = regularPath ? JsonTraversal.Unescape(pointer["#/paths/".Length..]) : "";
-        HashSet<string> variables = Regex.Matches(path, "\\{([^{}]+)\\}").Select(static match => match.Groups[1].Value)
-                                         .ToHashSet(StringComparer.Ordinal);
-        if (regularPath && Regex.Replace(path, "\\{[^{}]+\\}", "").IndexOfAny(['{', '}']) >= 0)
-            throw new InvalidOperationException($"Malformed path template '{path}'.");
+                           !pointer.AsSpan("#/paths/".Length).Contains('/');
+        HashSet<string>? variables = null;
+        string? path = null;
+        if (regularPath && pointer.AsSpan().IndexOfAny('{', '}') >= 0)
+        {
+            path = JsonTraversal.Unescape(pointer["#/paths/".Length..]);
+            ReadOnlySpan<char> remaining = path;
+            int start;
+            while ((start = remaining.IndexOfAny('{', '}')) >= 0)
+            {
+                int end = remaining[(start + 1)..].IndexOfAny('{', '}');
+                if (remaining[start] != '{' || end <= 0 || remaining[start + end + 1] != '}')
+                    throw new InvalidOperationException($"Malformed path template '{path}'.");
+                (variables ??= new HashSet<string>(StringComparer.Ordinal)).Add(remaining.Slice(start + 1, end).ToString());
+                remaining = remaining[(start + end + 2)..];
+            }
+        }
         foreach ((string method, JsonNode? value) in JsonTraversal.Operations(pathItem))
         {
             if (value is not JsonObject operation)
                 continue;
-            var names = new HashSet<(string, string)>();
-            var pathNames = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<(string, string)>? names = null;
+            int pathCount = 0;
+            bool mismatch = false;
             if (operation["parameters"] is JsonArray parameters)
                 foreach (JsonNode? node in parameters)
                 {
@@ -227,7 +240,7 @@ public sealed partial class OpenApiMerger
                     string name = StringValue(parameter["name"]) ?? "";
                     string location = StringValue(parameter["in"]) ?? "";
                     if (name.Length == 0 || location is not ("path" or "query" or "header" or "cookie" or "querystring") ||
-                        !names.Add((name, location)))
+                        !(names ??= []).Add((name, location)))
                         throw new InvalidOperationException(
                             $"Invalid or duplicate parameter '{name}' in '{location}' for '{method}' at {pointer}.");
                     if (location == "path")
@@ -236,13 +249,14 @@ public sealed partial class OpenApiMerger
                             !flag)
                             throw new InvalidOperationException(
                                 $"Path parameter '{name}' must be required for '{method}' at {pointer}.");
-                        pathNames.Add(name);
+                        pathCount++;
+                        mismatch |= variables?.Contains(name) != true;
                     }
                 }
 
-            if (regularPath && !variables.SetEquals(pathNames))
+            if (regularPath && (mismatch || (variables?.Count ?? 0) != pathCount))
                 throw new InvalidOperationException(
-                    $"Path parameters for '{method} {path}' must match its template variables.");
+                    $"Path parameters for '{method} {path ?? JsonTraversal.Unescape(pointer["#/paths/".Length..])}' must match its template variables.");
         }
     }
 }

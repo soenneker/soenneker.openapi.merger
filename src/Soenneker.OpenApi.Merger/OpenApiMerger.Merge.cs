@@ -56,7 +56,7 @@ public sealed partial class OpenApiMerger
             {
                 if (item is not JsonObject parameter)
                     throw new InvalidOperationException($"Invalid parameter at {pointer}.");
-                JsonObject resolved = Dereference(parameter, new HashSet<string>(StringComparer.Ordinal));
+                JsonObject resolved = parameter.ContainsKey("$ref") ? Dereference(parameter, new HashSet<string>(StringComparer.Ordinal)) : parameter;
                 string name = StringValue(resolved["name"]) ??
                               throw new InvalidOperationException($"Parameter at {pointer} has no name.");
                 string location = StringValue(resolved["in"]) ??
@@ -80,8 +80,8 @@ public sealed partial class OpenApiMerger
             {
                 JsonObject resolved = Dereference(obj, new HashSet<string>(StringComparer.Ordinal));
                 obj.Clear();
-                foreach ((string key, JsonNode? value) in resolved)
-                    obj[key] = value?.DeepClone();
+                foreach ((string key, JsonNode? value) in Detach(resolved))
+                    obj[key] = value;
             }
 
             List<(string Name, string Location, JsonNode Node)> inheritedParameters =
@@ -97,21 +97,29 @@ public sealed partial class OpenApiMerger
                     throw new InvalidOperationException($"Servers at {pointer}/{method} must be an array.");
                 List<(string Name, string Location, JsonNode Node)> localParameters =
                     Parameters(operation["parameters"], pointer + "/" + method);
-                (string Name, string Location, JsonNode Node)[] effective = inheritedParameters
-                                                                            .Where(inherited =>
-                                                                                !localParameters.Any(local =>
-                                                                                    local.Name == inherited.Name &&
-                                                                                    local.Location ==
-                                                                                    inherited.Location))
-                                                                            .Concat(localParameters)
-                                                                            .OrderBy(
-                                                                                static parameter => parameter.Location,
-                                                                                StringComparer.Ordinal)
-                                                                            .ThenBy(static parameter => parameter.Name,
-                                                                                StringComparer.Ordinal).ToArray();
-                if (effective.Length > 0)
-                    operation["parameters"] =
-                        new JsonArray(effective.Select(static parameter => parameter.Node.DeepClone()).ToArray());
+                if (inheritedParameters.Count != 0 || localParameters.Count > 1)
+                {
+                    int localCount = localParameters.Count;
+                    foreach (var inherited in inheritedParameters)
+                    {
+                        int index = 0;
+                        while (index < localCount && (localParameters[index].Name != inherited.Name ||
+                                                      localParameters[index].Location != inherited.Location))
+                            index++;
+                        if (index == localCount)
+                            localParameters.Add(inherited);
+                    }
+
+                    localParameters.Sort(static (left, right) =>
+                    {
+                        int location = string.CompareOrdinal(left.Location, right.Location);
+                        return location != 0 ? location : string.CompareOrdinal(left.Name, right.Name);
+                    });
+                    var effective = new JsonArray();
+                    foreach (var parameter in localParameters)
+                        effective.Add(parameter.Node.DeepClone());
+                    operation["parameters"] = effective;
+                }
                 if (!operation.ContainsKey("security"))
                     operation["security"] = root["security"]?.DeepClone() ?? new JsonArray();
                 if (operation["servers"] is not JsonArray operationServers || operationServers.Count == 0)
@@ -129,7 +137,7 @@ public sealed partial class OpenApiMerger
         if (source[section] is not JsonObject paths)
             return;
         JsonObject destination = (merged[section] ??= new JsonObject()).AsObject();
-        foreach ((string path, JsonNode? node) in paths)
+        foreach ((string path, JsonNode? node) in Detach(paths))
         {
             if (section == "paths" && path.StartsWith("x-", StringComparison.Ordinal))
             {
@@ -141,7 +149,7 @@ public sealed partial class OpenApiMerger
                 throw new InvalidOperationException($"Path '{path}' must contain a path item.");
             if (destination[path] is not JsonObject existing)
             {
-                destination[path] = candidate.DeepClone();
+                destination[path] = candidate;
                 continue;
             }
 
@@ -378,7 +386,8 @@ public sealed partial class OpenApiMerger
             string id = baseId;
             for (int suffix = 2; !ids.Add(id); suffix++)
                 id = baseId + "_" + suffix;
-            obj["operationId"] = id;
+            if (StringValue(obj["operationId"]) != id)
+                obj["operationId"] = id;
         });
     }
 }
