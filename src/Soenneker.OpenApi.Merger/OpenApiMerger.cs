@@ -373,7 +373,9 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         }
         if (!TryResolvePointer(target.Document, fragment, out _, uriEncoded: false))
             throw new InvalidOperationException($"Unresolved reference '{reference}' in '{source.FilePath}'.");
-        string[] segments = fragment[2..].Split('/').Select(JsonTraversal.Unescape).ToArray();
+        string[] segments = fragment[2..].Split('/');
+        for (int i = 0; i < segments.Length; i++)
+            segments[i] = JsonTraversal.Unescape(segments[i]);
         if (segments.Length >= 3 && segments[0] == "components" && target.ComponentRenameMaps.TryGetValue(segments[1], out Dictionary<string, string>? names)
             && names.TryGetValue(segments[2], out string? name))
             segments[2] = name;
@@ -383,7 +385,9 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             segments[1] = ToSafeId(target.Prefix) + "_" + segments[1];
         else
             throw new InvalidOperationException($"Reference '{reference}' targets a document location that is not retained by the merge.");
-        return "#/" + string.Join('/', segments.Select(static segment => Uri.EscapeDataString(JsonTraversal.Escape(segment))));
+        for (int i = 0; i < segments.Length; i++)
+            segments[i] = Uri.EscapeDataString(JsonTraversal.Escape(segments[i]));
+        return "#/" + string.Join('/', segments);
     }
 
     private static Dictionary<string, List<(int Index, string Name, string Pointer)>> IndexInheritance(JsonObject schemas)
