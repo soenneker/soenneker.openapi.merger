@@ -315,10 +315,23 @@ public sealed partial class OpenApiMerger
         if (node is JsonObject obj)
         {
             var result = new JsonObject();
-            var entries = obj.ToArray();
-            Array.Sort(entries, static (left, right) => string.CompareOrdinal(left.Key, right.Key));
-            foreach ((string key, JsonNode? value) in entries)
+            for (int i = 1; i < obj.Count; i++)
+            {
+                if (string.CompareOrdinal(obj.GetAt(i - 1).Key, obj.GetAt(i).Key) <= 0)
+                    continue;
+
+                var entries = obj.ToArray();
+                Array.Sort(entries, static (left, right) => string.CompareOrdinal(left.Key, right.Key));
+                foreach ((string key, JsonNode? value) in entries)
+                    result[key] = value == null ? null : SortObject(value);
+                return result;
+            }
+
+            for (int i = 0; i < obj.Count; i++)
+            {
+                (string key, JsonNode? value) = obj.GetAt(i);
                 result[key] = value == null ? null : SortObject(value);
+            }
             return result;
         }
 
