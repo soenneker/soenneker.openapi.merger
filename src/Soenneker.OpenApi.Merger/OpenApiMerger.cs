@@ -94,18 +94,33 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         return await MergeDirectory(targetDirectory, cancellationToken).ConfigureAwait(false);
     }
 
+    // OpenApiJsonWriter needs a TextWriter. Keep one bounded buffer, never the writer or its culture.
+    private static StringBuilder? _serializationBuffer;
+
     public string ToJson(OpenApiDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
-        using var text = new StringWriter(new StringBuilder(4096));
-        var writer = new OpenApiJsonWriter(text);
-        if (_versions.TryGetValue(document, out OutputVersion? version) && version.Is32)
-            document.SerializeAsV32(writer);
-        else if (version?.Is31 == true)
-            document.SerializeAsV31(writer);
-        else
-            document.SerializeAsV3(writer);
-        return EscapeUnescapedJsonControlCharacters(text.ToString());
+        StringBuilder buffer = Interlocked.Exchange(ref _serializationBuffer, null) ?? new StringBuilder(4096);
+        try
+        {
+            using var text = new StringWriter(buffer);
+            var writer = new OpenApiJsonWriter(text);
+            if (_versions.TryGetValue(document, out OutputVersion? version) && version.Is32)
+                document.SerializeAsV32(writer);
+            else if (version?.Is31 == true)
+                document.SerializeAsV31(writer);
+            else
+                document.SerializeAsV3(writer);
+            return EscapeUnescapedJsonControlCharacters(text.ToString());
+        }
+        finally
+        {
+            if (buffer.Capacity <= 32_768)
+            {
+                buffer.Clear();
+                Interlocked.CompareExchange(ref _serializationBuffer, buffer, null);
+            }
+        }
     }
 
     private async ValueTask<SourceDocument?> LoadSource(string prefix, string path, bool discovery, CancellationToken cancellationToken)
@@ -639,6 +654,10 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
     private static bool IsSupportedFile(string path) => IsYamlFile(path) || Path.GetExtension(path).Equals(".json", StringComparison.OrdinalIgnoreCase);
     private static bool LooksLikeOpenApi(string content) => System.Text.RegularExpressions.Regex.IsMatch(content, "(?m)^\\s*(?:[\"']?(?:openapi|swagger)[\"']?)\\s*:") || content.Contains("\"openapi\"", StringComparison.Ordinal) || content.Contains("\"swagger\"", StringComparison.Ordinal);
 
+    private static readonly System.Buffers.SearchValues<char> _jsonSpecialChars = System.Buffers.SearchValues.Create(
+        "\"\\\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000a\u000b\u000c\u000d\u000e\u000f" +
+        "\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f");
+
     private static string EscapeUnescapedJsonControlCharacters(string json)
     {
         if (json.AsSpan().IndexOfAnyExceptInRange(' ', char.MaxValue) < 0)
@@ -648,29 +667,33 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         const string hex = "0123456789ABCDEF";
         int start = 0;
         bool inString = false;
-        bool escaped = false;
         for (int i = 0; i < json.Length; i++)
         {
+            ReadOnlySpan<char> remaining = json.AsSpan(i);
+            int next = inString ? remaining.IndexOfAny(_jsonSpecialChars) : remaining.IndexOf('"');
+            if (next < 0)
+                break;
+
+            i += next;
             char ch = json[i];
-            if (inString && ch < ' ')
+            if (ch == '"')
+                inString = !inString;
+            else if (ch == '\\')
             {
-                if (escaped)
+                if (++i == json.Length)
+                    break;
+                if (json[i] < ' ')
                     throw new JsonException("A control character cannot follow an unpaired JSON escape character.");
+            }
+            else
+            {
                 if (start == 0)
                     builder.EnsureCapacity(json.Length);
                 builder.Append(json.AsSpan(start, i - start));
                 start = i + 1;
                 builder.Append('\\', 'u', '0');
                 builder.Append('0', hex[ch >> 4], hex[ch & 15]);
-                escaped = false;
-                continue;
             }
-            if (escaped)
-                escaped = false;
-            else if (inString && ch == '\\')
-                escaped = true;
-            else if (ch == '"')
-                inString = !inString;
         }
         if (start == 0)
             return json;
