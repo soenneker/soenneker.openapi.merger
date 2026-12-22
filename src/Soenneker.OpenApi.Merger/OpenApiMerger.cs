@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.OpenApi;
 using Microsoft.OpenApi.Reader;
+using Soenneker.Utils.PooledStringBuilders;
 using Soenneker.Git.Util.Abstract;
 using Soenneker.OpenApi.Merger.Abstract;
 using Soenneker.OpenApi.Merger.Dtos;
@@ -621,15 +622,15 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             !value.AsSpan().ContainsAnyExcept("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"))
             return value;
 
-        var builder = new StringBuilder(value.Length);
+        using var builder = new PooledStringBuilder(stackalloc char[128]);
         foreach (char ch in value)
         {
             char next = char.IsAsciiLetterOrDigit(ch) || ch == '_' ? ch : '_';
-            if (next != '_' || builder.Length == 0 || builder[^1] != '_')
+            if (next != '_' || builder.Length == 0 || builder.AsSpan()[^1] != '_')
                 builder.Append(next);
         }
-        string result = builder.ToString().Trim('_');
-        return result.Length == 0 ? "default" : result;
+        ReadOnlySpan<char> result = builder.AsSpan().Trim('_');
+        return result.IsEmpty ? "default" : result.ToString();
     }
 
     private static bool IsComponentName(string name) => name.Length > 0 && name.All(static ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-' or '.');
@@ -640,7 +641,11 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
 
     private static string EscapeUnescapedJsonControlCharacters(string json)
     {
-        StringBuilder? builder = null;
+        if (json.AsSpan().IndexOfAnyExceptInRange(' ', char.MaxValue) < 0)
+            return json;
+
+        using var builder = new PooledStringBuilder(stackalloc char[256]);
+        const string hex = "0123456789ABCDEF";
         int start = 0;
         bool inString = false;
         bool escaped = false;
@@ -651,10 +656,12 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             {
                 if (escaped)
                     throw new JsonException("A control character cannot follow an unpaired JSON escape character.");
-                builder ??= new StringBuilder(json.Length);
-                builder.Append(json, start, i - start);
+                if (start == 0)
+                    builder.EnsureCapacity(json.Length);
+                builder.Append(json.AsSpan(start, i - start));
                 start = i + 1;
-                builder.Append("\\u").Append(((int)ch).ToString("X4"));
+                builder.Append('\\', 'u', '0');
+                builder.Append('0', hex[ch >> 4], hex[ch & 15]);
                 escaped = false;
                 continue;
             }
@@ -665,6 +672,10 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             else if (ch == '"')
                 inString = !inString;
         }
-        return builder is null ? json : builder.Append(json, start, json.Length - start).ToString();
+        if (start == 0)
+            return json;
+
+        builder.Append(json.AsSpan(start));
+        return builder.ToString();
     }
 }

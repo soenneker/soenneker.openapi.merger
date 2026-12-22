@@ -416,7 +416,7 @@ public sealed partial class OpenApiMerger
             if (existing == null)
             {
                 var copy = (JsonObject)tag.DeepClone();
-                destination.Add(copy);
+                destination.Add((JsonNode)copy);
                 if (name == null) unnamed = copy;
                 else byName?.Add(name, copy);
                 continue;
