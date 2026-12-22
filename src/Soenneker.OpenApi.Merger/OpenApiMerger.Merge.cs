@@ -379,16 +379,52 @@ public sealed partial class OpenApiMerger
         if (source["tags"] is not JsonArray tags)
             return;
         JsonArray destination = (merged["tags"] ??= new JsonArray()).AsArray();
-        foreach (JsonObject tag in tags.OfType<JsonObject>())
+        if (tags.Count == 0) return;
+
+        // Preserve first-match semantics for duplicate names, including unnamed tags.
+        Dictionary<string, JsonObject>? byName = null;
+        JsonObject? unnamed = null;
+        if (tags.Count > 4)
         {
-            JsonObject? existing = destination.OfType<JsonObject>()
-                                              .FirstOrDefault(item =>
-                                                  StringValue(item["name"]) == StringValue(tag["name"]));
-            if (existing == null)
-                destination.Add(tag.DeepClone());
+            byName = new Dictionary<string, JsonObject>(Math.Max(destination.Count, tags.Count), StringComparer.Ordinal);
+            foreach (JsonNode? node in destination)
+            {
+                if (node is not JsonObject item) continue;
+                if (StringValue(item["name"]) is string name)
+                    byName.TryAdd(name, item);
+                else
+                    unnamed ??= item;
+            }
+        }
+
+        foreach (JsonNode? node in tags)
+        {
+            if (node is not JsonObject tag) continue;
+            string? name = StringValue(tag["name"]);
+            JsonObject? existing = null;
+            if (byName != null)
+                existing = name == null ? unnamed : byName.GetValueOrDefault(name);
             else
-                foreach ((string key, JsonNode? value) in tag)
-                    MergeMetadata(existing, key, value, "tag " + StringValue(tag["name"]));
+            {
+                foreach (JsonNode? candidate in destination)
+                {
+                    if (candidate is not JsonObject item || StringValue(item["name"]) != name) continue;
+                    existing = item;
+                    break;
+                }
+            }
+            if (existing == null)
+            {
+                var copy = (JsonObject)tag.DeepClone();
+                destination.Add(copy);
+                if (name == null) unnamed = copy;
+                else byName?.Add(name, copy);
+                continue;
+            }
+
+            string context = "tag " + name;
+            foreach ((string key, JsonNode? value) in tag)
+                MergeMetadata(existing, key, value, context);
         }
     }
 
