@@ -36,32 +36,41 @@ internal static class JsonTraversal
 
         action(obj, kind, pointer);
 
+        // Child, Map and Array keys are fixed OpenAPI keywords. Only user-supplied names need escaping.
         void Child(string key, ObjectKind childKind)
         {
             if (obj.TryGetPropertyValue(key, out JsonNode? child))
-                Visit(child, childKind, action, pointer + "/" + Escape(key));
+                Visit(child, childKind, action, pointer + "/" + key);
         }
         void Map(string key, ObjectKind childKind)
         {
-            if (!obj.ContainsKey(key))
+            if (!obj.TryGetPropertyValue(key, out JsonNode? child))
                 return;
-            if (obj[key] is not JsonObject map)
+            if (child is not JsonObject map)
                 throw new InvalidOperationException($"Expected an object at {pointer}/{key}.");
+            if (map.Count == 0)
+                return;
+
+            string prefix = pointer + "/" + key + "/";
             for (int i = 0, count = map.Count; i < count; i++)
             {
                 (string name, JsonNode? value) = map.GetAt(i);
                 if (!name.StartsWith("x-", StringComparison.Ordinal) || key is not ("paths" or "responses"))
-                    Visit(value, childKind, action, pointer + "/" + Escape(key) + "/" + Escape(name));
+                    Visit(value, childKind, action, JsonPointerToken.Append(prefix, name));
             }
         }
         void Array(string key, ObjectKind childKind)
         {
-            if (!obj.ContainsKey(key))
+            if (!obj.TryGetPropertyValue(key, out JsonNode? child))
                 return;
-            if (obj[key] is not JsonArray array || (kind == ObjectKind.Schema && array.Count == 0))
+            if (child is not JsonArray array || (kind == ObjectKind.Schema && array.Count == 0))
                 throw new InvalidOperationException($"Invalid array at {pointer}/{key}.");
+            if (array.Count == 0)
+                return;
+
+            string prefix = pointer + "/" + key + "/";
             for (int i = 0; i < array.Count; i++)
-                Visit(array[i], childKind, action, pointer + "/" + Escape(key) + "/" + i);
+                Visit(array[i], childKind, action, prefix + i);
         }
 
         switch (kind)
@@ -75,12 +84,15 @@ internal static class JsonTraversal
                 Array("tags", ObjectKind.Tag);
                 if (obj["components"] is JsonObject components)
                     foreach ((string section, ObjectKind componentKind) in ComponentSections)
-                        if (components[section] is JsonObject entries)
+                        if (components[section] is JsonObject { Count: > 0 } entries)
+                        {
+                            string prefix = pointer + "/components/" + section + "/";
                             for (int i = 0, count = entries.Count; i < count; i++)
                             {
                                 (string name, JsonNode? value) = entries.GetAt(i);
-                                Visit(value, componentKind, action, pointer + "/components/" + section + "/" + Escape(name));
+                                Visit(value, componentKind, action, JsonPointerToken.Append(prefix, name));
                             }
+                        }
                 break;
             case ObjectKind.PathItem:
                 foreach ((string name, _) in obj)
@@ -158,10 +170,10 @@ internal static class JsonTraversal
                 yield return entry;
         if (pathItem["additionalOperations"] is JsonObject additional)
             foreach (var entry in additional)
-                yield return new("additionalOperations/" + Escape(entry.Key), entry.Value);
+                yield return new(JsonPointerToken.Append("additionalOperations/", entry.Key), entry.Value);
     }
 
     internal static bool IsHttpMethod(string method) => method is "get" or "put" or "post" or "delete" or "options" or "head" or "patch" or "trace" or "query";
-    internal static string Escape(string value) => value.Replace("~", "~0", StringComparison.Ordinal).Replace("/", "~1", StringComparison.Ordinal);
+    internal static string Escape(string value) => JsonPointerToken.Append(string.Empty, value);
     internal static string Unescape(string value) => value.Replace("~1", "/", StringComparison.Ordinal).Replace("~0", "~", StringComparison.Ordinal);
 }

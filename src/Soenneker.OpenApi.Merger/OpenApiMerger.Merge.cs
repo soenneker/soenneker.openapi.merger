@@ -269,7 +269,7 @@ public sealed partial class OpenApiMerger
                             var renamed = new JsonObject();
                             foreach ((string scheme, JsonNode? scopes) in requirement)
                             {
-                                string schemeReference = "#/components/securitySchemes/" + JsonTraversal.Escape(scheme);
+                                string schemeReference = JsonPointerToken.Append("#/components/securitySchemes/", scheme);
                                 string name = AddReference(schemeReference, ObjectKind.SecurityScheme);
                                 renamed[name] = scopes?.DeepClone();
                                 // Unused OAuth scopes and scope descriptions do not change this operation's contract.

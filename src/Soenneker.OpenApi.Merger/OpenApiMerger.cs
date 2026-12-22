@@ -414,7 +414,7 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             (string name, JsonNode? child) = schemas.GetAt(i);
             if (child is not JsonObject schema || schema["allOf"] is not JsonArray parents)
                 continue;
-            string pointer = "#/components/schemas/" + JsonTraversal.Escape(name);
+            string pointer = JsonPointerToken.Append("#/components/schemas/", name);
             foreach (JsonNode? node in parents)
             {
                 if (node is not JsonObject parent || StringValue(parent["$ref"]) is not string reference)
@@ -477,7 +477,7 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             (string key, JsonNode? value) = mapping.GetAt(i);
             string reference = StringValue(value) ?? throw new InvalidOperationException($"Invalid discriminator mapping '{key}' in '{source.FilePath}'.");
             if (source.ComponentRenameMaps["schemas"].ContainsKey(reference))
-                reference = "#/components/schemas/" + JsonTraversal.Escape(reference);
+                reference = JsonPointerToken.Append("#/components/schemas/", reference);
             mapping[key] = RewriteReference(reference, source, lookup);
         }
     }
