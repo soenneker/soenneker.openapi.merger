@@ -59,6 +59,56 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         return MergeSources(sources, cancellationToken);
     }
 
+    public async ValueTask<OpenApiDocument> MergeSameApi(IEnumerable<string> filePaths, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(filePaths);
+        cancellationToken.ThrowIfCancellationRequested();
+        SourceDocument? primary = null;
+        var supplements = new List<JsonObject>();
+        var seen = new HashSet<string>(_filePathComparer);
+        foreach (string path in filePaths)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentException.ThrowIfNullOrWhiteSpace(path);
+            if (!seen.Add(Path.GetFullPath(path)))
+                throw new InvalidOperationException($"OpenAPI file '{path}' was supplied more than once.");
+            SourceDocument source = (await LoadSource(null, path, false, cancellationToken, primary?.Document).ConfigureAwait(false))!;
+            if (primary == null)
+            {
+                primary = source;
+                continue;
+            }
+
+            JsonObject root = primary.Document;
+            JsonObject supplement = source.Document;
+            if (Version.Parse(StringValue(root["openapi"])!).Minor != Version.Parse(StringValue(supplement["openapi"])!).Minor)
+                throw new InvalidOperationException($"'{path}' must use the same OpenAPI minor version as '{primary.FilePath}'.");
+
+            // Collect shared components before comparing any duplicate operations. Local references can
+            // point into the base API or a later supplement, regardless of which file contains the model.
+            root["components"] ??= new JsonObject();
+            MergeComponents(root, supplement, transfer: true, reuseIdentical: true);
+            MergeTags(root, supplement);
+            foreach ((string key, JsonNode? value) in supplement)
+            {
+                if (key is "info" or "openapi" or "paths" or "components" or "webhooks" or "tags") continue;
+                if (key is ("security" or "servers" or "jsonSchemaDialect") && !root.ContainsKey(key))
+                    throw new InvalidOperationException($"'{path}' cannot change the base API's '{key}' defaults.");
+                MergeMetadata(root, key, value, path);
+            }
+            supplements.Add(supplement);
+        }
+
+        if (primary == null) throw new InvalidOperationException("A base OpenAPI document is required.");
+        foreach (JsonObject supplement in supplements)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            MergePathMap(primary.Document, supplement, "paths", sameApi: true);
+            MergePathMap(primary.Document, supplement, "webhooks", sameApi: true);
+        }
+        return MergeSources([primary], cancellationToken);
+    }
+
     public async ValueTask<OpenApiDocument> MergeDirectory(string directoryPath, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directoryPath);
@@ -123,7 +173,8 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         }
     }
 
-    private async ValueTask<SourceDocument?> LoadSource(string prefix, string path, bool discovery, CancellationToken cancellationToken)
+    private async ValueTask<SourceDocument?> LoadSource(string? prefix, string path, bool discovery, CancellationToken cancellationToken,
+        JsonObject? primary = null)
     {
         string fullPath = Path.GetFullPath(path);
         if (!await _fileUtil.Exists(fullPath, cancellationToken).ConfigureAwait(false))
@@ -147,6 +198,11 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             throw new InvalidOperationException($"Invalid OpenAPI JSON or YAML in '{fullPath}': {ex.Message}", ex);
         }
 
+        if (primary != null && root != null && !root.ContainsKey("swagger"))
+        {
+            if (!root.ContainsKey("openapi")) root["openapi"] = primary["openapi"]!.DeepClone();
+            if (!root.ContainsKey("info")) root["info"] = primary["info"]!.DeepClone();
+        }
         if (root == null || (!root.ContainsKey("openapi") && !root.ContainsKey("swagger")))
         {
             if (discovery)
@@ -163,10 +219,10 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             root["paths"] = new JsonObject();
         if (root["paths"] is not JsonObject && !(!version.StartsWith("3.0.", StringComparison.Ordinal) && root["webhooks"] is JsonObject))
             throw new InvalidOperationException($"'{fullPath}' requires a paths object (or webhooks for OpenAPI 3.1 or 3.2).");
-        ValidatePrefix(prefix);
+        if (prefix != null) ValidatePrefix(prefix);
         if (version.StartsWith("3.0.", StringComparison.Ordinal) && (root.ContainsKey("webhooks") || root.ContainsKey("jsonSchemaDialect") || root["components"]?["pathItems"] != null))
             throw new InvalidOperationException($"'{fullPath}' uses OpenAPI 3.1 fields with an OpenAPI 3.0 version declaration.");
-        return new SourceDocument(fullPath, prefix.Trim('/'), root);
+        return new SourceDocument(fullPath, prefix?.Trim('/') ?? "", root);
     }
 
     private OpenApiDocument MergeSources(List<SourceDocument> sources, CancellationToken cancellationToken)
@@ -205,12 +261,14 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
 
         // Keep originals intact until every cross-document pointer has been resolved.
         var transformed = new List<(SourceDocument Source, JsonObject Root)>();
+        // Only MergeSameApi creates an unprefixed source, after combining the inputs in a single namespace.
+        bool sameApi = sources.Count == 1 && sources[0].Prefix.Length == 0;
         foreach (SourceDocument source in sources)
         {
             cancellationToken.ThrowIfCancellationRequested();
             JsonObject root = (JsonObject)source.Document.DeepClone();
             Dictionary<string, List<(int Index, string Name, string Pointer)>>? inheritance = null;
-            string operationPrefix = ToSafeId(source.Prefix) + "_";
+            string operationPrefix = sameApi ? "" : ToSafeId(source.Prefix) + "_";
             JsonTraversal.Visit(root, ObjectKind.Document, (obj, kind, pointer) =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -228,9 +286,10 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
                     RewriteSecurity(obj, source);
                 if (kind == ObjectKind.Operation)
                 {
-                    string baseId = operationPrefix + ToSafeId(StringValue(obj["operationId"]) ?? pointer);
+                    string? declared = StringValue(obj["operationId"]);
+                    string baseId = sameApi && declared != null ? declared : operationPrefix + ToSafeId(declared ?? pointer);
                     string id = baseId;
-                    for (int suffix = 2; !operationIds.Add(id); suffix++)
+                    for (int suffix = 2; (sameApi && id != declared && source.OperationPointers.ContainsKey(id)) || !operationIds.Add(id); suffix++)
                         id = baseId + "_" + suffix;
                     obj["operationId"] = id;
                 }
@@ -254,6 +313,13 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             RenameKeys(root["components"] as JsonObject, source.ComponentRenameMaps);
             RenamePaths(root, source.Prefix);
             transformed.Add((source, root));
+        }
+
+        if (sameApi)
+        {
+            JsonObject root = transformed[0].Root;
+            NormalizeInheritedSettings(root, root, transformed);
+            return FinishMerge(root, is31, is32, cancellationToken);
         }
 
         var merged = new JsonObject
@@ -321,6 +387,11 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             MergeMetadata(merged, "x-merged-postman-collections", postmanCollections, "document");
         if (documentMetadata.Count > 0)
             MergeMetadata(merged, "x-merged-document-metadata", documentMetadata, "document");
+        return FinishMerge(merged, is31, is32, cancellationToken);
+    }
+
+    private OpenApiDocument FinishMerge(JsonObject merged, bool is31, bool is32, CancellationToken cancellationToken)
+    {
         // References to reusable path items/callbacks are also part of the resulting document.
         EnsureUniqueOperationIds(merged);
         ValidateContract(merged, cancellationToken);
@@ -398,7 +469,7 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         else if (segments.Length >= 2 && segments[0] == "paths")
             segments[1] = PrefixPath(target.Prefix, segments[1]);
         else if (segments.Length >= 2 && segments[0] == "webhooks")
-            segments[1] = ToSafeId(target.Prefix) + "_" + segments[1];
+            segments[1] = WebhookName(target.Prefix, segments[1]);
         else
             throw new InvalidOperationException($"Reference '{reference}' targets a document location that is not retained by the merge.");
         for (int i = 0; i < segments.Length; i++)
@@ -523,6 +594,8 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         }
     }
 
+    private static string WebhookName(string prefix, string name) => prefix.Length == 0 ? name : ToSafeId(prefix) + "_" + name;
+
     private static void RenamePaths(JsonObject root, string prefix)
     {
         foreach (string section in new[] { "paths", "webhooks" })
@@ -531,14 +604,14 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
                 continue;
             foreach ((string key, JsonNode? value) in Detach(paths))
             {
-                string newKey = section == "paths" && key.StartsWith("x-", StringComparison.Ordinal) ? key : section == "paths" ? PrefixPath(prefix, key) : ToSafeId(prefix) + "_" + key;
+                string newKey = section == "paths" && key.StartsWith("x-", StringComparison.Ordinal) ? key : section == "paths" ? PrefixPath(prefix, key) : WebhookName(prefix, key);
                 if (!paths.TryAdd(newKey, value))
                     throw new InvalidOperationException($"Multiple paths become '{newKey}' after applying prefix '{prefix}'.");
             }
         }
     }
 
-    private static void MergeComponents(JsonObject merged, JsonObject source, bool transfer = false)
+    private static void MergeComponents(JsonObject merged, JsonObject source, bool transfer = false, bool reuseIdentical = false)
     {
         if (source["components"] is not JsonObject components)
             return;
@@ -554,7 +627,8 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
             JsonObject destination = (merged["components"]![section] ??= new JsonObject()).AsObject();
             IEnumerable<KeyValuePair<string, JsonNode?>> members = transfer ? Detach(map) : map;
             foreach ((string name, JsonNode? value) in members)
-                if (!destination.TryAdd(name, transfer ? value : value?.DeepClone()))
+                if (!destination.TryAdd(name, transfer ? value : value?.DeepClone()) &&
+                    !(reuseIdentical && JsonNode.DeepEquals(destination[name], value)))
                     throw new InvalidOperationException($"Component name collision: {section}/{name}.");
         }
     }
@@ -627,6 +701,7 @@ public sealed partial class OpenApiMerger : IOpenApiMerger
         string literalPath = System.Text.RegularExpressions.Regex.Replace(path, @"\{[^{}]+\}", "");
         if (!path.StartsWith('/') || literalPath.Contains('?') || literalPath.Contains('#') || literalPath.Any(char.IsWhiteSpace))
             throw new InvalidOperationException($"Invalid OpenAPI path '{path}'.");
+        if (prefix.Length == 0) return path;
         string start = "/" + prefix.Trim('/');
         return path == start || path.StartsWith(start + "/", StringComparison.Ordinal) ? path : start + path;
     }

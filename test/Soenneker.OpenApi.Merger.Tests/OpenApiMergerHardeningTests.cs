@@ -17,7 +17,10 @@ public sealed partial class OpenApiMergerTests
         }}
         """;
 
-    private async Task<JsonObject> MergeJson(CancellationToken token, params (string Prefix, string Json)[] inputs)
+    private Task<JsonObject> MergeJson(CancellationToken token, params (string Prefix, string Json)[] inputs) =>
+        MergeFiles(token, false, inputs);
+
+    private async Task<JsonObject> MergeFiles(CancellationToken token, bool sameApi, params (string Prefix, string Json)[] inputs)
     {
         string directory = Path.Combine(Path.GetTempPath(), "openapi-merger-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -30,12 +33,77 @@ public sealed partial class OpenApiMergerTests
                 await _fileUtil.Write(path, inputs[i].Json, cancellationToken: token);
                 files[i] = (inputs[i].Prefix, path);
             }
-            return JsonNode.Parse(_util.ToJson(await _util.MergeOpenApis(files, token)))!.AsObject();
+            OpenApiDocument merged = sameApi
+                ? await _util.MergeSameApi(files.Select(f => f.Item2), token)
+                : await _util.MergeOpenApis(files, token);
+            return JsonNode.Parse(_util.ToJson(merged))!.AsObject();
         }
         finally
         {
             Directory.Delete(directory, recursive: true);
         }
+    }
+
+    [Test]
+    public async Task Same_api_shares_models_and_preserves_routes_ids_and_inheritance(CancellationToken token)
+    {
+        const string primary = """
+            {"openapi":"3.1.0","info":{"title":"Market","version":"4"},
+             "servers":[{"url":"https://example.org"}],"security":[{"apiKey":[]}],
+             "components":{"securitySchemes":{"apiKey":{"type":"apiKey","in":"header","name":"X-Key"}},
+               "schemas":{"Quote":{"type":"object","properties":{"price":{"type":"number"}}}}},
+             "paths":{"/quotes/{symbol}":{"parameters":[{"in":"path","name":"symbol","required":true,"schema":{"type":"string"}}],
+               "get":{"operationId":"quotes.get","responses":{"200":{"description":"Quote"}}}}}}
+            """;
+        const string supplement = """
+            {"paths":{"/quotes/{symbol}":{
+               "get":{"operationId":"quotes.get","responses":{"200":{"description":"Quote","content":{"application/json":{"schema":{"$ref":"#/components/schemas/Quote"}}}}}},
+               "post":{"operationId":"quotes.create","responses":{"201":{"description":"Created"}}}},
+              "/ping":{"get":{"operationId":"ping","security":[],"responses":{"200":{"description":"OK"}}}}},
+             "components":{"schemas":{"Quote":{"properties":{"price":{"type":"number"}},"type":"object"}}}}
+            """;
+        JsonObject result = await MergeFiles(token, true, ("", primary), ("", supplement), ("", primary));
+        await Assert.That(result["info"]!["title"]!.ToString()).IsEqualTo("Market");
+        await Assert.That(result["components"]!["schemas"]!.AsObject().Count).IsEqualTo(1);
+        await Assert.That(result["paths"]!.AsObject().Count).IsEqualTo(2);
+        JsonNode path = result["paths"]!["/quotes/{symbol}"]!;
+        await Assert.That(path["get"]!["operationId"]!.ToString()).IsEqualTo("quotes.get");
+        await Assert.That(path["get"]!["responses"]!["200"]!["content"]!["application/json"]!["schema"]!["$ref"]!.ToString())
+            .IsEqualTo("#/components/schemas/Quote");
+        await Assert.That(path["post"]!["parameters"]![0]!["name"]!.ToString()).IsEqualTo("symbol");
+        await Assert.That(path["post"]!["security"]![0]!["apiKey"]).IsNotNull();
+        await Assert.That(path["post"]!["servers"]![0]!["url"]!.ToString()).IsEqualTo("https://example.org");
+        await Assert.That(result["paths"]!["/ping"]!["get"]!["security"]!.AsArray().Count).IsEqualTo(0);
+    }
+
+    [Test]
+    public async Task Same_api_preserves_local_links_and_reserves_declared_operation_ids(CancellationToken token)
+    {
+        const string supplement = """
+            {"paths":{"/quotes":{"get":{"responses":{"200":{"description":"OK","links":{"back":{"operationId":"list"}}}}}},
+                      "/more":{"get":{"operationId":"paths_1quotes_get","responses":{"200":{"description":"OK"}}}}}}
+            """;
+        JsonObject result = await MergeFiles(token, true, ("", Minimal), ("", supplement));
+        JsonNode paths = result["paths"]!;
+        await Assert.That(paths["/more"]!["get"]!["operationId"]!.ToString()).IsEqualTo("paths_1quotes_get");
+        await Assert.That(paths["/quotes"]!["get"]!["operationId"]!.ToString()).IsEqualTo("paths_1quotes_get_2");
+        await Assert.That(paths["/items"]!["get"]!["operationId"]!.ToString()).IsEqualTo("list");
+        string link = paths["/quotes"]!["get"]!["responses"]!["200"]!["links"]!["back"]!["operationRef"]!.ToString();
+        await Assert.That(Uri.UnescapeDataString(link)).IsEqualTo("#/paths/~1items/get");
+    }
+
+    [Test]
+    [Arguments("""{"paths":{"/items":{"get":{"responses":{"404":{"description":"Missing"}}}}}}""")]
+    [Arguments("""{"components":{"schemas":{"Item":{"type":"integer"}}}}""")]
+    [Arguments("""{"paths":{},"security":[{"apiKey":[]}]}""")]
+    [Arguments("""{"paths":{"/items":{"servers":[{"url":"https://different.example.org"}]}}}""")]
+    [Arguments("""{"openapi":"3.1.0","paths":{}}""")]
+    public async Task Same_api_rejects_conflicts(string patch, CancellationToken token)
+    {
+        const string types = """{"components":{"schemas":{"Item":{"type":"string"}}}}""";
+        try { await MergeFiles(token, true, ("", Minimal), ("", types), ("", patch)); }
+        catch (InvalidOperationException) { return; }
+        throw new InvalidOperationException("Expected a merge conflict.");
     }
 
     [Test]

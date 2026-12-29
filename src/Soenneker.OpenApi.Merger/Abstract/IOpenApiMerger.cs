@@ -32,6 +32,20 @@ public interface IOpenApiMerger
     ValueTask<OpenApiDocument> MergeOpenApis(IEnumerable<(string prefix, string filePath)> inputs, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Extends one API with additional paths, methods and reusable components without prefixing routes or operation IDs.
+    /// </summary>
+    /// <param name="filePaths">A complete OpenAPI document followed by JSON or YAML documents or fragments of the same API.</param>
+    /// <param name="cancellationToken">Token used to cancel the operation.</param>
+    /// <returns>The validated combined document with the first input's API identity.</returns>
+    /// <remarks>
+    /// Supplements can omit openapi and info. Use the same OpenAPI minor version and local references into the combined
+    /// document. New methods inherit shared security, servers and path parameters. Matching components are reused.
+    /// Equivalent operations can supply missing response content or schemas. Conflicting contracts fail the merge.
+    /// To add parameters or servers to a new method on an existing path, declare them on the method itself.
+    /// </remarks>
+    ValueTask<OpenApiDocument> MergeSameApi(IEnumerable<string> filePaths, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Merges every OpenAPI file discovered beneath <paramref name="directoryPath"/> into a single document.
     /// </summary>
     /// <param name="directoryPath">The root directory to search recursively for JSON and YAML documents.</param>

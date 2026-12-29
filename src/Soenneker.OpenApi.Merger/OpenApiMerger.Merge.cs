@@ -142,7 +142,7 @@ public sealed partial class OpenApiMerger
         });
     }
 
-    private static void MergePathMap(JsonObject merged, JsonObject source, string section)
+    private static void MergePathMap(JsonObject merged, JsonObject source, string section, bool sameApi = false)
     {
         if (source[section] is not JsonObject paths)
             return;
@@ -162,6 +162,9 @@ public sealed partial class OpenApiMerger
                 destination[path] = candidate;
                 continue;
             }
+
+            if (sameApi && JsonNode.DeepEquals(existing, candidate)) continue;
+            bool hasExistingMethods = sameApi && (existing.ContainsKey("$ref") || JsonTraversal.Operations(existing).Any());
 
             foreach ((string field, JsonNode? value) in candidate)
             {
@@ -185,6 +188,8 @@ public sealed partial class OpenApiMerger
                 }
                 if (!JsonTraversal.IsHttpMethod(field))
                 {
+                    if (hasExistingMethods && field is ("parameters" or "servers" or "$ref") && !existing.ContainsKey(field))
+                        throw new InvalidOperationException($"Adding '{field}' at '{path}' would change existing operations. Set it on the new operation instead.");
                     MergeMetadata(existing, field, value, path);
                     continue;
                 }
@@ -197,9 +202,10 @@ public sealed partial class OpenApiMerger
                     continue;
                 }
 
+                if (sameApi && JsonNode.DeepEquals(previous, operation)) continue;
                 JsonObject enrichedPrevious = (JsonObject)previous.DeepClone();
                 JsonObject enrichedOperation = (JsonObject)operation.DeepClone();
-                FillMissingResponseSchemas(enrichedPrevious, enrichedOperation);
+                FillMissingResponseSchemas(enrichedPrevious, enrichedOperation, sameApi);
                 if (!JsonNode.DeepEquals(OperationSignature(enrichedPrevious, merged), OperationSignature(enrichedOperation, merged)))
                     throw new InvalidOperationException(
                         $"Multiple source documents produced different operations for '{field} {path}'.");

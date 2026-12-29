@@ -6,13 +6,22 @@ namespace Soenneker.OpenApi.Merger;
 
 public sealed partial class OpenApiMerger
 {
-    private static void FillMissingResponseSchemas(JsonObject left, JsonObject right)
+    private static void FillMissingResponseSchemas(JsonObject left, JsonObject right, bool sameApi)
     {
         if (left["responses"] is not JsonObject responses || right["responses"] is not JsonObject otherResponses) return;
         foreach ((string status, JsonNode? response) in responses)
         {
-            if (response is not JsonObject first || first["content"] is not JsonObject content ||
-                otherResponses[status] is not JsonObject second || second["content"] is not JsonObject otherContent) continue;
+            if (response is not JsonObject first || otherResponses[status] is not JsonObject second) continue;
+            // A supplement can supply the entire missing media map for a description-only response.
+            // Never overwrite an explicit content map or attach content to a reference.
+            if (sameApi && !first.ContainsKey("$ref") && !second.ContainsKey("$ref"))
+            {
+                if (!first.ContainsKey("content") && second["content"] is JsonObject supplied)
+                    first["content"] = supplied.DeepClone();
+                else if (!second.ContainsKey("content") && first["content"] is JsonObject original)
+                    second["content"] = original.DeepClone();
+            }
+            if (first["content"] is not JsonObject content || second["content"] is not JsonObject otherContent) continue;
             foreach ((string type, JsonNode? media) in content)
             {
                 if (media is not JsonObject firstMedia || otherContent[type] is not JsonObject secondMedia) continue;
